@@ -23,8 +23,11 @@ let _openskyCacheTime = 0;
 let _openskyCacheMeta = null;
 /** @type {number|null} Source snapshot epoch from the cached OpenSky body. */
 let _openskyCacheSourceEpochMs = null;
+/** In-flight global state requests, shared across concurrent proxy callers. */
+const _openskyStatesInFlight = new Map();
 /** TTL for the OpenSky response cache (ms). */
 const OPENSKY_CACHE_MS = 9000;
+const OPENSKY_UPSTREAM_TIMEOUT_MS = 10_000;
 // --- OpenSky credit governor (field-test fix 2026-07-06) -------------------
 // The global /states/all this proxy fetches costs 4 CREDITS per call against
 // OpenSky's ~4000/day authenticated budget — a day with the app open burned
@@ -77,6 +80,59 @@ const ADSBLOL_POINT_MAX_RESPONSE_BYTES = 8 * 1024 * 1024;
 // current instead of coasting a stale worldwide frame indefinitely.
 const OPENSKY_SOURCE_STALE_MS = 120_000;
 
+async function withOpenSkyTimeout(operation) {
+  const controller = new AbortController();
+  const timeoutId = setTimeout(
+    () =>
+      controller.abort(
+        new DOMException('OpenSky upstream request timed out', 'TimeoutError'),
+      ),
+    OPENSKY_UPSTREAM_TIMEOUT_MS,
+  );
+  try {
+    return await operation(controller.signal);
+  } finally {
+    clearTimeout(timeoutId);
+  }
+}
+
+function openSkyCacheWouldRegress(sourceEpochMs) {
+  return (
+    Number.isFinite(_openskyCacheSourceEpochMs) &&
+    (!Number.isFinite(sourceEpochMs) ||
+      sourceEpochMs < _openskyCacheSourceEpochMs)
+  );
+}
+
+function storeOpenSkyCache(body, status, cachedAt, sourceEpochMs, meta) {
+  if (openSkyCacheWouldRegress(sourceEpochMs)) return false;
+  _openskyCacheBody = body;
+  _openskyCacheStatus = status;
+  _openskyCacheTime = cachedAt;
+  _openskyCacheSourceEpochMs = sourceEpochMs;
+  _openskyCacheMeta = meta;
+  return true;
+}
+
+function serveNewerOpenSkyCache(res, requestedMode, now) {
+  const cachedMeta = _openskyCacheMeta || {
+    usedMode: 'unknown',
+    reason: 'cached_stale',
+  };
+  const isStale = now - _openskyCacheTime >= _openskyTtlMs;
+  res.writeHead(
+    _openskyCacheStatus || 200,
+    buildOpenSkyHeaders({
+      cacheStatus: isStale ? 'STALE' : 'HIT',
+      requestedMode,
+      usedMode: cachedMeta.usedMode || 'unknown',
+      reason: 'out_of_order_snapshot_serving_newer_cache',
+      staleSeconds: isStale ? (now - _openskyCacheTime) / 1000 : undefined,
+    }),
+  );
+  res.end(_openskyCacheBody);
+}
+
 /**
  * Obtain a valid OpenSky OAuth2 bearer token, refreshing if needed.
  *
@@ -102,21 +158,26 @@ export async function getOpenSkyToken() {
   // Wrap the async token fetch in a shared promise stored in _openskyTokenPromise
   _openskyTokenPromise = (async () => {
     try {
-      const res = await fetch(
-        'https://auth.opensky-network.org/auth/realms/opensky-network/protocol/openid-connect/token',
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-          body: `grant_type=client_credentials&client_id=${encodeURIComponent(clientId)}&client_secret=${encodeURIComponent(clientSecret)}`,
-        },
-      );
+      const { res, data } = await withOpenSkyTimeout(async (signal) => {
+        const res = await fetch(
+          'https://auth.opensky-network.org/auth/realms/opensky-network/protocol/openid-connect/token',
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+            body: `grant_type=client_credentials&client_id=${encodeURIComponent(clientId)}&client_secret=${encodeURIComponent(clientSecret)}`,
+            signal,
+          },
+        );
 
-      let data = null;
-      try {
-        data = await res.json();
-      } catch {
-        data = null;
-      }
+        let data = null;
+        try {
+          data = await res.json();
+        } catch (error) {
+          if (signal.aborted) throw error;
+          data = null;
+        }
+        return { res, data };
+      });
 
       const accessToken = data?.access_token;
       const expiresIn = Number(data?.expires_in);
@@ -470,31 +531,55 @@ export function openSkyProxy() {
           }
         }
 
-        let upstream = await fetch(
-          'https://opensky-network.org/api/states/all?extended=1',
-          { headers },
+        const stateRequest = coalesceProxyRequest(
+          _openskyStatesInFlight,
+          `${requestedMode}:${usedMode}`,
+          () =>
+            withOpenSkyTimeout(async (signal) => {
+              let response = await fetch(
+                'https://opensky-network.org/api/states/all?extended=1',
+                { headers, signal },
+              );
+              let requestUsedMode = usedMode;
+              let requestReason = reason;
+              // Auto-mode fallback: if OAuth was rejected, retry with Basic credentials.
+              if (
+                (response.status === 401 || response.status === 403) &&
+                requestedMode === 'auto' &&
+                requestUsedMode === 'oauth' &&
+                hasBasicCreds
+              ) {
+                const retryHeaders = {
+                  Accept: 'application/json',
+                  Authorization: `Basic ${Buffer.from(`${basicUser}:${basicPass}`).toString('base64')}`,
+                };
+                response = await fetch(
+                  'https://opensky-network.org/api/states/all?extended=1',
+                  { headers: retryHeaders, signal },
+                );
+                requestUsedMode = 'basic';
+                requestReason = 'oauth_rejected_fallback_basic';
+              }
+              const body = await response.text();
+              return {
+                status: response.status,
+                ok: response.ok,
+                headers: response.headers,
+                body,
+                usedMode: requestUsedMode,
+                reason: requestReason,
+              };
+            }),
         );
-        // Auto-mode fallback: if OAuth was rejected, retry with Basic credentials
-        if (
-          (upstream.status === 401 || upstream.status === 403) &&
-          requestedMode === 'auto' &&
-          usedMode === 'oauth' &&
-          hasBasicCreds
-        ) {
-          const retryHeaders = {
-            Accept: 'application/json',
-            Authorization: `Basic ${Buffer.from(`${basicUser}:${basicPass}`).toString('base64')}`,
-          };
-          upstream = await fetch(
-            'https://opensky-network.org/api/states/all?extended=1',
-            { headers: retryHeaders },
-          );
-          usedMode = 'basic';
-          reason = 'oauth_rejected_fallback_basic';
-        }
-
-        let body = await upstream.text();
+        const upstream = await stateRequest.promise;
+        usedMode = upstream.usedMode;
+        reason = upstream.reason;
+        let body = upstream.body;
         const sourceEpochMs = upstream.ok ? openSkySourceEpochMs(body) : null;
+        if (upstream.ok && openSkyCacheWouldRegress(sourceEpochMs)) {
+          serveNewerOpenSkyCache(res, requestedMode, now);
+          return;
+        }
         if (
           upstream.ok &&
           openSkySourceIsStale(sourceEpochMs, now) &&
@@ -507,11 +592,11 @@ export function openSkyProxy() {
         ) {
           // Keep the last global snapshot available as a fail-soft cache,
           // but do not label or render it as a fresh live result.
-          _openskyCacheBody = body;
-          _openskyCacheStatus = upstream.status;
-          _openskyCacheTime = now;
-          _openskyCacheSourceEpochMs = sourceEpochMs;
-          _openskyCacheMeta = { requestedMode, usedMode, reason };
+          storeOpenSkyCache(body, upstream.status, now, sourceEpochMs, {
+            requestedMode,
+            usedMode,
+            reason,
+          });
           return;
         }
         if (upstream.status === 429) {
@@ -616,15 +701,16 @@ export function openSkyProxy() {
         // Only cache successful responses — error responses (401/403/429/5xx)
         // should not be served from cache on subsequent requests
         if (upstream.ok) {
-          _openskyCacheBody = body;
-          _openskyCacheStatus = upstream.status;
-          _openskyCacheTime = now;
-          _openskyCacheSourceEpochMs = sourceEpochMs;
-          _openskyCacheMeta = {
-            requestedMode,
-            usedMode,
-            reason,
-          };
+          if (
+            !storeOpenSkyCache(body, upstream.status, now, sourceEpochMs, {
+              requestedMode,
+              usedMode,
+              reason,
+            })
+          ) {
+            serveNewerOpenSkyCache(res, requestedMode, now);
+            return;
+          }
           // Credit governor: adapt the cache TTL to the remaining daily
           // budget so a continuously-open app stretches its polls instead of
           // exhausting the quota mid-day. Success also clears any cooldown.

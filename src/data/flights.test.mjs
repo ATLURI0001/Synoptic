@@ -661,7 +661,7 @@ test('civil tracked readout: a callsign-less enriched contact reads as its regis
 
   const realFetch = globalThis.fetch;
   globalThis.fetch = async () => ({
-    ok: true, status: 200, headers: { get: () => null }, json: async () => ({ time: 0, states: [] }),
+    ok: true, status: 200, headers: { get: () => null }, json: async () => ({ time: Math.floor(Date.now() / 1000), states: [] }),
   });
   try {
     await flightsLayer.update({ camera: { positionCartographic: null }, scene: {} });

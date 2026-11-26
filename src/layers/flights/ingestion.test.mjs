@@ -9,6 +9,7 @@ function setup(source) {
     _trackingRefreshEpoch: 0,
     _lastSource: 'Fixture',
     _lastCoverage: 'local',
+    _lastUpdate: null,
     _retryAt: 0,
   };
   const accepted = [];
@@ -81,5 +82,126 @@ test('civil acquisition publishes source time and uses a replaced source on the 
   assert.equal(probe.feed._backoff, true);
   assert.equal(probe.feed._lastError, 'Source snapshot time unavailable');
   assert.deepEqual(probe.labels, ['First', 'Second']);
+  assert.equal(probe.restores.length, 2);
+});
+
+test('civil acquisition ignores older snapshots and preserves the newest source time', async () => {
+  const snapshots = [
+    {
+      records: ['newest'],
+      source: 'First',
+      observedAtMs: 2000,
+      freshness: 'fresh',
+    },
+    {
+      records: ['older'],
+      source: 'Second',
+      observedAtMs: 1500,
+      freshness: 'fresh',
+    },
+  ];
+  const probe = setup({
+    async getSnapshot() {
+      return snapshots.shift();
+    },
+  });
+
+  await probe.update(null);
+  await probe.update(null);
+
+  assert.deepEqual(
+    probe.accepted.map((snapshot) => snapshot.records[0]),
+    ['newest'],
+  );
+  assert.equal(probe.feed._lastUpdate, 2000);
+  assert.equal(probe.feed._backoff, true);
+  assert.equal(probe.feed._lastError, 'Out-of-order source snapshot ignored');
+  assert.equal(
+    probe.feed._lastTrackingRefreshOutcome.status,
+    'source-unavailable',
+  );
+  assert.equal(probe.feed._lastSource, 'First');
+  assert.deepEqual(probe.labels, ['First']);
+  assert.equal(probe.restores.length, 1);
+});
+
+test('civil acquisition preserves timestamped data when a later snapshot has unknown time', async () => {
+  const snapshots = [
+    {
+      records: ['timestamped'],
+      source: 'Timestamped',
+      observedAtMs: 2000,
+      freshness: 'fresh',
+    },
+    {
+      records: ['unknown-time'],
+      source: 'Unknown-time',
+      observedAtMs: null,
+      freshness: 'unknown',
+    },
+  ];
+  const probe = setup({
+    async getSnapshot() {
+      return snapshots.shift();
+    },
+  });
+
+  await probe.update(null);
+  await probe.update(null);
+
+  assert.deepEqual(
+    probe.accepted.map((snapshot) => snapshot.records[0]),
+    ['timestamped'],
+  );
+  assert.equal(probe.feed._lastUpdate, 2000);
+  assert.equal(probe.feed._backoff, true);
+  assert.equal(probe.feed._lastError, 'Source snapshot time unavailable');
+  assert.equal(probe.feed._lastSource, 'Timestamped');
+  assert.deepEqual(probe.labels, ['Timestamped']);
+  assert.equal(
+    probe.feed._lastTrackingRefreshOutcome.status,
+    'source-unavailable',
+  );
+  assert.equal(probe.restores.length, 1);
+});
+
+test('civil acquisition accepts an initial unknown-time snapshot and later timestamps', async () => {
+  const snapshots = [
+    {
+      records: ['initial-unknown'],
+      source: 'Unknown-time',
+      observedAtMs: null,
+      freshness: 'unknown',
+    },
+    {
+      records: ['timestamped'],
+      source: 'Timestamped',
+      observedAtMs: 3000,
+      freshness: 'fresh',
+    },
+  ];
+  const probe = setup({
+    async getSnapshot() {
+      return snapshots.shift();
+    },
+  });
+
+  await probe.update(null);
+  assert.deepEqual(
+    probe.accepted.map((snapshot) => snapshot.records[0]),
+    ['initial-unknown'],
+  );
+  assert.equal(probe.feed._lastUpdate, null);
+  assert.equal(probe.feed._lastError, 'Source snapshot time unavailable');
+
+  await probe.update(null);
+  assert.deepEqual(
+    probe.accepted.map((snapshot) => snapshot.records[0]),
+    ['initial-unknown', 'timestamped'],
+  );
+  assert.equal(probe.feed._lastUpdate, 3000);
+  assert.equal(probe.feed._backoff, false);
+  assert.equal(probe.feed._lastError, null);
+  assert.deepEqual(probe.labels, ['Unknown-time', 'Timestamped']);
   assert.equal(probe.restores.length, 2);
 });

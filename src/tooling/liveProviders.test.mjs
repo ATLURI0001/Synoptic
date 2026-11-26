@@ -139,6 +139,187 @@ test('OpenSky state and track routes share tokens, retain cache and use regional
   assert.equal(JSON.parse(fallback.body).states[0][0], 'abc123');
 });
 
+test('OpenSky coalesces concurrent misses and does not replace a newer snapshot', async (t) => {
+  environment(t, {
+    OPENSKY_AUTH_MODE: 'anon',
+    OPENSKY_CLIENT_ID: undefined,
+    OPENSKY_CLIENT_SECRET: undefined,
+  });
+  let now = 1_800_000_000_000;
+  const firstEpoch = Math.floor(now / 1000);
+  t.mock.method(Date, 'now', () => now);
+  let releaseFirst;
+  let stateCalls = 0;
+  t.mock.method(globalThis, 'fetch', async (url) => {
+    if (!url.includes('/states/')) throw Error(`Unexpected URL: ${url}`);
+    stateCalls += 1;
+    if (stateCalls === 1) {
+      return new Promise((resolve) => {
+        releaseFirst = () =>
+          resolve(
+            Response.json(
+              { time: firstEpoch, states: [] },
+              { headers: { 'x-rate-limit-remaining': '3000' } },
+            ),
+          );
+      });
+    }
+    return Response.json({
+      time: firstEpoch - 1,
+      states: [['older']],
+    });
+  });
+  const fresh = await import(
+    `../../server/providers/aircraft/opensky.js?resilience=${now}`
+  );
+  const request = install(fresh.openSkyProxy());
+  const first = request('/api/opensky', '/');
+  const concurrent = request('/api/opensky', '/');
+  await new Promise(setImmediate);
+  assert.equal(stateCalls, 1);
+  releaseFirst();
+  const [firstResponse, concurrentResponse] = await Promise.all([
+    first,
+    concurrent,
+  ]);
+  assert.equal(firstResponse.statusCode, 200);
+  assert.equal(concurrentResponse.statusCode, 200);
+  assert.equal(stateCalls, 1);
+
+  now += 10_000;
+  const olderResponse = await request('/api/opensky', '/');
+  assert.equal(stateCalls, 2);
+  assert.equal(
+    olderResponse.headers['x-opensky-auth-reason'],
+    'out_of_order_snapshot_serving_newer_cache',
+  );
+  assert.equal(
+    JSON.parse(olderResponse.body).time,
+    Math.floor((now - 10_000) / 1000),
+  );
+});
+
+test('OpenSky upstream timeout returns 502 without a cached snapshot', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  environment(t, {
+    OPENSKY_AUTH_MODE: 'anon',
+    OPENSKY_CLIENT_ID: undefined,
+    OPENSKY_CLIENT_SECRET: undefined,
+  });
+  t.mock.method(console, 'error', () => {});
+
+  const coldModule = await import(
+    `../../server/providers/aircraft/opensky.js?cold-timeout=${Date.now()}`
+  );
+  let coldSignal;
+  t.mock.method(globalThis, 'fetch', (_url, options) => {
+    coldSignal = options.signal;
+    return new Promise((_resolve, reject) => {
+      coldSignal.addEventListener('abort', () => reject(coldSignal.reason), {
+        once: true,
+      });
+    });
+  });
+  const coldRequest = install(coldModule.openSkyProxy())('/api/opensky', '/');
+  await new Promise(setImmediate);
+  assert.ok(coldSignal);
+  t.mock.timers.tick(10_000);
+  const coldResponse = await coldRequest;
+  assert.equal(coldSignal.reason.name, 'TimeoutError');
+  assert.equal(coldResponse.statusCode, 502);
+});
+
+test('OpenSky OAuth timeout falls back to the anonymous state request', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  environment(t, {
+    OPENSKY_AUTH_MODE: 'oauth',
+    OPENSKY_CLIENT_ID: 'fixture-client',
+    OPENSKY_CLIENT_SECRET: 'fixture-secret',
+    OPENSKY_USERNAME: undefined,
+    OPENSKY_PASSWORD: undefined,
+  });
+  t.mock.method(console, 'warn', () => {});
+  let tokenSignal;
+  let stateCalls = 0;
+  t.mock.method(globalThis, 'fetch', (url, options) => {
+    if (url.includes('/token')) {
+      tokenSignal = options.signal;
+      return new Promise((_resolve, reject) => {
+        tokenSignal.addEventListener(
+          'abort',
+          () => reject(tokenSignal.reason),
+          { once: true },
+        );
+      });
+    }
+    if (url.includes('/states/')) {
+      stateCalls += 1;
+      assert.equal(options.headers.Authorization, undefined);
+      return Promise.resolve(
+        Response.json({ time: Math.floor(Date.now() / 1000), states: [] }),
+      );
+    }
+    throw Error(`Unexpected URL: ${url}`);
+  });
+  const fresh = await import(
+    `../../server/providers/aircraft/opensky.js?token-timeout=${Date.now()}`
+  );
+  const pending = install(fresh.openSkyProxy())('/api/opensky', '/');
+  await new Promise(setImmediate);
+  assert.ok(tokenSignal);
+  t.mock.timers.tick(10_000);
+  const response = await pending;
+  assert.equal(tokenSignal.reason.name, 'TimeoutError');
+  assert.equal(stateCalls, 1);
+  assert.equal(response.statusCode, 200);
+});
+
+test('OpenSky upstream timeout serves the stale cached snapshot', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  environment(t, {
+    OPENSKY_AUTH_MODE: 'anon',
+    OPENSKY_CLIENT_ID: undefined,
+    OPENSKY_CLIENT_SECRET: undefined,
+  });
+  t.mock.method(console, 'error', () => {});
+  let now = 1_800_000_000_000;
+  t.mock.method(Date, 'now', () => now);
+  let stateCalls = 0;
+  let warmSignal;
+  t.mock.method(globalThis, 'fetch', (url, options) => {
+    assert.ok(url.includes('/states/'));
+    stateCalls += 1;
+    if (stateCalls === 1) {
+      return Promise.resolve(
+        Response.json(
+          { time: Math.floor(now / 1000), states: [] },
+          { headers: { 'x-rate-limit-remaining': '3000' } },
+        ),
+      );
+    }
+    warmSignal = options.signal;
+    return new Promise((_resolve, reject) => {
+      warmSignal.addEventListener('abort', () => reject(warmSignal.reason), {
+        once: true,
+      });
+    });
+  });
+  const warmModule = await import(
+    `../../server/providers/aircraft/opensky.js?warm-timeout=${now}`
+  );
+  const warmRequest = install(warmModule.openSkyProxy());
+  const cached = await warmRequest('/api/opensky', '/');
+  now += 10_000;
+  const timeoutRequest = warmRequest('/api/opensky', '/');
+  await new Promise(setImmediate);
+  assert.ok(warmSignal);
+  t.mock.timers.tick(10_000);
+  const stale = await timeoutRequest;
+  assert.equal(stale.statusCode, 200);
+  assert.equal(stale.headers['x-opensky-cache'], 'STALE');
+  assert.equal(stale.body, cached.body);
+});
+
 test('military aircraft route preserves fresh cache and stale response after upstream failure', async (t) => {
   let now = Date.now();
   let calls = 0;

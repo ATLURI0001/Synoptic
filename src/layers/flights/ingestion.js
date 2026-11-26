@@ -46,6 +46,19 @@ export function createIngestion({
             ? 'Source snapshot time unavailable'
             : `Source snapshot ${Math.max(2, Math.round(sourceAgeMs / 60_000))} min old`
           : null;
+        const hasSourceEpoch = Number.isFinite(sourceEpochMs);
+        if (
+          Number.isFinite(feed._lastUpdate) &&
+          (!hasSourceEpoch || sourceEpochMs < feed._lastUpdate)
+        ) {
+          feed._backoff = true;
+          if (hasSourceEpoch) {
+            feed._lastError = 'Out-of-order source snapshot ignored';
+          } else {
+            feed._lastError = 'Source snapshot time unavailable';
+          }
+          return;
+        }
         feed._lastSource = snapshot.source;
         feed._lastCoverage = snapshot.coverage;
         setSourceLabel(feed._lastSource);
@@ -53,7 +66,7 @@ export function createIngestion({
         feed._count = accepted.count;
         // Freshness belongs to the source snapshot, not the moment this browser
         // received a cached 200 response.
-        feed._lastUpdate = sourceEpochMs;
+        if (hasSourceEpoch) feed._lastUpdate = sourceEpochMs;
         feed._lastTrackingRefreshOutcome = {
           epoch: trackingRefreshEpoch,
           status: 'accepted',
